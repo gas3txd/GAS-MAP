@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Маршруты">
+<meta name="theme-color" content="#1d2a2f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="leaflet/leaflet.css">
+<title>Маршруты</title>
+<style>
+:root{--ink:#1d2a2f;--paper:#f6f7f5;--line:#d9ddd8;--mute:#667276;--walk:#2f7d4f;--car:#2456a6;--truck:#c76a00;--r:14px}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--paper)}
+#map{position:absolute;inset:0}
+.panel{position:absolute;left:0;right:0;bottom:0;max-height:62%;overflow:auto;background:var(--paper);border-radius:var(--r) var(--r) 0 0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));box-shadow:0 -2px 14px rgba(0,0,0,.18);z-index:1000}
+@media(min-width:760px){.panel{left:14px;right:auto;bottom:14px;width:380px;border-radius:var(--r);max-height:calc(100% - 28px)}}
+.modes{display:flex;gap:6px;margin-bottom:10px}
+.modes button{flex:1;padding:9px 0;border:1px solid var(--line);background:#fff;border-radius:10px;font:inherit;color:var(--ink)}
+.modes button[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.field{display:flex;gap:6px;margin-bottom:8px}
+input{width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;font:inherit;background:#fff;color:var(--ink)}
+.icon{flex:none;width:44px;border:1px solid var(--line);background:#fff;border-radius:10px;font:inherit}
+.truck{display:none;grid-template-columns:repeat(5,1fr);gap:6px;margin:2px 0 10px}
+.truck.on{display:grid}
+.truck label{font-size:12px;color:var(--mute)}
+.truck input{padding:8px 6px;margin-top:2px}
+.go{width:100%;padding:12px;border:0;border-radius:10px;background:var(--ink);color:#fff;font:inherit;font-weight:600}
+.go:disabled{opacity:.5}
+.sum{margin:10px 0 2px;font-weight:600}
+.msg{margin-top:8px;color:var(--mute);font-size:14px}
+.msg.err{color:#b3261e}
+ol{margin:6px 0 0;padding-left:20px;font-size:14px}
+ol li{padding:3px 0}
+.pin{width:26px;height:26px;border-radius:50%;background:var(--ink);color:#fff;display:grid;place-items:center;font-size:13px;font-weight:700;border:2px solid #fff}
+button:focus-visible,input:focus-visible{outline:2px solid #2456a6;outline-offset:1px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel">
+  <div class="modes" role="group" aria-label="Вид маршрута">
+    <button data-m="foot-walking" aria-pressed="false">Пешком</button>
+    <button data-m="driving-car" aria-pressed="true">Авто</button>
+    <button data-m="driving-hgv" aria-pressed="false">Грузовик</button>
+  </div>
+  <div class="field"><input id="a" placeholder="Откуда" autocomplete="off"><button class="icon" id="loc" title="Моё местоположение" aria-label="Моё местоположение">⌖</button></div>
+  <div class="field"><input id="b" placeholder="Куда" autocomplete="off"><button class="icon" id="swap" title="Поменять местами" aria-label="Поменять местами">⇅</button></div>
+  <div class="truck" id="truck">
+    <div><label for="t_w">Вес, т</label><input id="t_w" inputmode="decimal" value="20"></div>
+    <div><label for="t_h">Высота, м</label><input id="t_h" inputmode="decimal" value="3.8"></div>
+    <div><label for="t_wd">Ширина, м</label><input id="t_wd" inputmode="decimal" value="2.55"></div>
+    <div><label for="t_l">Длина, м</label><input id="t_l" inputmode="decimal" value="12"></div>
+    <div><label for="t_ax">Ось, т</label><input id="t_ax" inputmode="decimal" value="10"></div>
+  </div>
+  <button class="go" id="go">Построить маршрут</button>
+  <div class="sum" id="sum"></div>
+  <div class="msg" id="msg">Введите адреса или нажмите на карту: первая точка — начало, вторая — конец.</div>
+  <ol id="steps"></ol>
+  <button class="icon" id="key" style="width:auto;padding:6px 10px;margin-top:10px;font-size:13px">Ключ OpenRouteService</button>
+</div>
+<script src="leaflet/leaflet.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const COLORS={"foot-walking":"#2f7d4f","driving-car":"#2456a6","driving-hgv":"#c76a00"};
+let mode="driving-car",pts=[null,null],markers=[null,null],line=null;
+const map=L.map("map",{zoomControl:false}).setView([55.75,37.62],5);
+L.control.zoom({position:"topright"}).addTo(map);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}).addTo(map);
+
+const getKey=()=>{try{return localStorage.getItem("ors_key")||""}catch(e){return ""}};
+function askKey(){const k=prompt("Вставьте бесплатный ключ OpenRouteService (openrouteservice.org → Dashboard → Request a token)",getKey());if(k!==null){try{localStorage.setItem("ors_key",k.trim())}catch(e){}}return getKey()}
+$("key").onclick=askKey;
+
+function say(t,err){const m=$("msg");m.textContent=t;m.className="msg"+(err?" err":"")}
+function setPoint(i,ll,label){
+  pts[i]=ll;
+  if(markers[i])markers[i].remove();
+  markers[i]=L.marker(ll,{icon:L.divIcon({className:"",html:`<div class="pin">${i?"B":"A"}</div>`,iconSize:[26,26],iconAnchor:[13,13]})}).addTo(map);
+  if(label)$(i?"b":"a").value=label;
+}
+map.on("click",e=>{
+  const i=pts[0]?(pts[1]?-1:1):0;
+  if(i<0){clearRoute();pts=[null,null];markers.forEach(m=>m&&m.remove());$("a").value=$("b").value="";setPoint(0,e.latlng,"Точка на карте");return}
+  setPoint(i,e.latlng,"Точка на карте");
+});
+function clearRoute(){if(line){line.remove();line=null}$("sum").textContent="";$("steps").innerHTML=""}
+
+document.querySelectorAll(".modes button").forEach(b=>b.onclick=()=>{
+  mode=b.dataset.m;
+  document.querySelectorAll(".modes button").forEach(x=>x.setAttribute("aria-pressed",x===b));
+  $("truck").classList.toggle("on",mode==="driving-hgv");
+  if(pts[0]&&pts[1])route();
+});
+$("swap").onclick=()=>{
+  const [p0,p1]=pts,va=$("a").value,vb=$("b").value;
+  if(p0)setPoint(1,p0,va);else if(markers[1]){markers[1].remove();markers[1]=null;pts[1]=null;$("b").value=""}
+  if(p1)setPoint(0,p1,vb);else if(markers[0]){markers[0].remove();markers[0]=null;pts[0]=null;$("a").value=""}
+};
+$("loc").onclick=()=>{
+  if(!navigator.geolocation)return say("Геолокация недоступна на этом устройстве.",1);
+  navigator.geolocation.getCurrentPosition(p=>{const ll=L.latLng(p.coords.latitude,p.coords.longitude);setPoint(0,ll,"Моё местоположение");map.setView(ll,13)},()=>say("Нет доступа к геолокации. Разрешите её в настройках браузера.",1));
+};
+
+async function geocode(text){
+  const key=getKey()||askKey();if(!key)throw new Error("Нужен ключ OpenRouteService.");
+  const r=await fetch(`https://api.openrouteservice.org/geocode/search?api_key=${encodeURIComponent(key)}&text=${encodeURIComponent(text)}&boundary.country=RU&size=1`);
+  if(!r.ok)throw new Error("Поиск адреса не сработал ("+r.status+"). Проверьте ключ.");
+  const j=await r.json(),f=j.features&&j.features[0];
+  if(!f)throw new Error("Адрес не найден: "+text);
+  return {ll:L.latLng(f.geometry.coordinates[1],f.geometry.coordinates[0]),label:f.properties.label};
+}
+const num=id=>parseFloat(String($(id).value).replace(",","."));
+const fmtD=m=>m>=1000?(m/1000).toFixed(m>=10000?0:1)+" км":Math.round(m)+" м";
+const fmtT=s=>{const m=Math.round(s/60),h=Math.floor(m/60);return h?h+" ч "+(m%60)+" мин":m+" мин"};
+
+async function route(){
+  const go=$("go");go.disabled=true;clearRoute();say("Строю маршрут…");
+  try{
+    for(const i of [0,1]){
+      const v=$(i?"b":"a").value.trim();
+      if(!pts[i]||(v&&v!=="Точка на карте"&&v!=="Моё местоположение"&&!markers[i])){if(!v)throw new Error("Укажите "+(i?"конец":"начало")+" маршрута.");const g=await geocode(v);setPoint(i,g.ll,g.label)}
+    }
+    const key=getKey()||askKey();if(!key)throw new Error("Нужен ключ OpenRouteService.");
+    const body={coordinates:pts.map(p=>[p.lng,p.lat]),language:"ru",instructions:true};
+    if(mode==="driving-hgv"){
+      const rs={weight:num("t_w"),height:num("t_h"),width:num("t_wd"),length:num("t_l"),axleload:num("t_ax")};
+      Object.keys(rs).forEach(k=>{if(!isFinite(rs[k]))delete rs[k]});
+      body.options={profile_params:{restrictions:rs}};
+    }
+    const r=await fetch(`https://api.openrouteservice.org/v2/directions/${mode}/geojson`,{method:"POST",headers:{"Content-Type":"application/json",Authorization:key},body:JSON.stringify(body)});
+    const j=await r.json();
+    if(!r.ok)throw new Error((j.error&&(j.error.message||j.error))||"Ошибка "+r.status);
+    const f=j.features[0],s=f.properties.summary;
+    line=L.polyline(f.geometry.coordinates.map(c=>[c[1],c[0]]),{color:COLORS[mode],weight:6,opacity:.9}).addTo(map);
+    map.fitBounds(line.getBounds(),{padding:[40,40]});
+    $("sum").textContent=fmtD(s.distance)+" · "+fmtT(s.duration);
+    say(mode==="driving-hgv"?"Грузовой маршрут по данным OpenStreetMap: ограничения могут быть неполными, проверяйте знаки.":"");
+    $("steps").innerHTML=f.properties.segments.flatMap(g=>g.steps).map(st=>`<li>${st.instruction} <span style="color:var(--mute)">(${fmtD(st.distance)})</span></li>`).join("");
+  }catch(e){say(e.message,1)}
+  go.disabled=false;
+}
+$("go").onclick=route;
+["a","b"].forEach(id=>$(id).addEventListener("input",()=>{const i=id==="b"?1:0;if(markers[i]){markers[i].remove();markers[i]=null;pts[i]=null}}));
+if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
+</script>
+</body>
+</html>
